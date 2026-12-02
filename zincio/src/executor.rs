@@ -782,9 +782,10 @@ impl Runtime {
             // Opportunistic timer spin: wakes timers before draining so they
             // are included in the same batch.
             #[cfg(feature = "time")]
-            if let Some(timer) = inner.timer.as_ref() {
-                let _ = timer.spin_and_get_deadline();
-            }
+            let spun = inner
+                .timer
+                .as_ref()
+                .map(|timer| timer.spin_and_get_deadline());
 
             batch.clear();
             inner.drain_ready(&mut batch, inner.batch_size);
@@ -802,13 +803,9 @@ impl Runtime {
                     continue;
                 }
 
+                // Nothing ran since the spin above, so its deadline still holds.
                 #[cfg(feature = "time")]
-                let (deadline, woken_up) = if let Some(timer) = inner.timer.as_ref() {
-                    // Spin the timing wheel
-                    timer.spin_and_get_deadline()
-                } else {
-                    (None, false)
-                };
+                let (deadline, woken_up) = spun.unwrap_or((None, false));
 
                 #[cfg(feature = "time")]
                 if woken_up {
