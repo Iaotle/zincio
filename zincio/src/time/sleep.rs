@@ -167,6 +167,15 @@ impl Future for Sleep {
         // The runtime's timer driver will wake the task by calling the task
         // waker when the timer expires.
 
+        // Polled again by the task the pending timer will wake, as a timeout
+        // polled beside the work it bounds is on each of that work's wakeups:
+        // nothing to read, cancel or submit again.
+        if let Some(handle) = this.handle {
+            if timer_rc.will_wake(handle, cx.waker()) {
+                return Poll::Pending;
+            }
+        }
+
         // Check if the deadline has actually been reached.
         if Instant::now() >= this.deadline {
             this.fired.set(true);
