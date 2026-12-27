@@ -4,6 +4,7 @@
 
 **Not yet released**
 
+- Fixed short sleeps and timeouts ending up to 64 ms late.
 - The `io_uring` driver now skips a cancel operation when deregistering a handle when no other operation is pending. This would improve performance in some cases. ([thank you, @Iaotle](https://github.com/ferronweb/zincio/pull/44))
 
 ## `zincio` 0.2.32
