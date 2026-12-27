@@ -1,5 +1,11 @@
 # `zincio` change log
 
+## `zincio` 0.2.32
+
+**Released in December 27, 2026*
+
+- Improved the performance of the signal handler on Linux ([thank you, @Iaotle](https://github.com/ferronweb/zincio/pull/43))
+
 ## `zincio` 0.2.31
 
 **Released in December 23, 2026**
