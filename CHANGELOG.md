@@ -1,5 +1,11 @@
 # `zincio` change log
 
+## `zincio` UNRELEASED
+
+**Not yet released**
+
+- Fixed sleeps ending late while the runtime is busy with short tasks.
+
 ## `zincio` 0.2.32
 
 **Released in December 27, 2026*
