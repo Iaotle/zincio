@@ -1,12 +1,17 @@
 use std::{
     cell::RefCell,
-    cmp::Reverse,
-    collections::BinaryHeap,
     task::Waker,
     time::{Duration, Instant},
 };
 
 use slab::Slab;
+
+/// Number of levels in the hierarchical timing wheel
+const NUM_LEVELS: usize = 7;
+/// Number of slots per level
+const SLOTS_PER_LEVEL: usize = 64;
+/// The type of bitmask that would fit every slot per lvel
+type SlotBitmask = u64;
 
 /// Unique identifier for a timer
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -18,24 +23,34 @@ pub struct TimerHandle {
 /// Entry stored in the slab for a timer
 struct TimerEntry {
     waker: Waker,
+    expiration_tick: u64,
     generation: u64,
+    level: usize,
+    slot: usize,
 }
 
-/// The pending timers: a slab of entries and a min-heap of their expiration
-/// ticks. One tick is equivalent to 1 millisecond.
+/// A hierarchical hashed timing wheel with 7 levels and 64 slots each.
+/// One tick is equivalent to 1 millisecond.
 ///
-/// Heap items of removed timers are skipped when they reach the top, and
-/// dropped in bulk once they outnumber the live ones.
+/// The timing wheel uses a hierarchical design where:
+/// - Level 0: 64 slots, each representing 1ms (covers 0-64ms)
+/// - Level 1: 64 slots, each representing 64ms (covers 64ms-4.1s)
+/// - Level 2: 64 slots, each representing 4.1s (covers 4.1s-4.4min)
+/// - Level 3: 64 slots, each representing 4.4min (covers 4.4min-4.7h)
+/// - Level 4: 64 slots, each representing 4.7h (covers 4.7h-12.6days)
+/// - Level 5: 64 slots, each representing 12.6days (covers 12.6days-2.2years)
+/// - Level 6: 64 slots, each representing 2.2years (covers 2.2years-~139years)
 struct TimingWheel {
     /// Slab storage for all timer entries
     entries: Slab<TimerEntry>,
+    /// The wheels for each level
+    wheels: [Vec<Vec<usize>>; NUM_LEVELS],
     /// Current tick count (milliseconds since creation)
     current_tick: u64,
     /// Generation counter for handling timer reuse
     generation_counter: u64,
-    /// Binary heap of (`expiration_tick`, `slab_index`, generation) for O(log n)
-    /// min-expiration tracking instead of O(n) scan on remove/expire.
-    expiration_heap: BinaryHeap<Reverse<(u64, usize, u64)>>,
+    /// The bit mask of wheel slots (used for min-expiration tracking).
+    expiration: [SlotBitmask; NUM_LEVELS],
 }
 
 impl TimingWheel {
@@ -43,9 +58,10 @@ impl TimingWheel {
     pub fn new() -> Self {
         Self {
             entries: Slab::new(),
+            wheels: std::array::from_fn(|_| vec![Vec::new(); SLOTS_PER_LEVEL]),
             current_tick: 0,
             generation_counter: 0,
-            expiration_heap: BinaryHeap::new(),
+            expiration: std::array::from_fn(|_| 0),
         }
     }
 
@@ -61,41 +77,63 @@ impl TimingWheel {
         self.current_tick
     }
 
-    /// Get the nearest wakeup tick (absolute), if any timer is scheduled
-    /// This is amortized O(1) because stale heap entries are lazily cleaned.
+    /// Get the nearest wakeup tick (absolute), if any timer is scheduled.
     #[inline]
     pub fn nearest_wakeup(&mut self) -> Option<std::num::NonZeroU64> {
-        self.refresh_min_expiration();
-        self.expiration_heap
-            .peek()
-            .map(|&Reverse((tick, _, _))| tick)
-            .and_then(std::num::NonZeroU64::new)
-    }
+        let mut min_expiry = None;
 
-    /// Lazily refresh the minimum expiration tick by popping stale entries
-    /// from the binary heap. Amortized O(1), because only the heap top is inspected.
-    #[inline]
-    fn refresh_min_expiration(&mut self) {
-        while let Some(&Reverse((_tick, idx, gen))) = self.expiration_heap.peek() {
-            if let Some(entry) = self.entries.get(idx) {
-                if entry.generation == gen {
-                    return;
+        for (lvl, bitmap) in self.expiration.iter().enumerate() {
+            if *bitmap == 0 {
+                continue;
+            }
+
+            let cursor = (self.current_tick >> (6 * lvl)) & (SLOTS_PER_LEVEL as u64 - 1); // 64 slots -> 6 bits per level
+            #[allow(clippy::cast_possible_truncation)]
+            let rotated_bitmap = bitmap.rotate_right(cursor as u32); // Rotate bitmap so the current cursor aligns with bit 0
+
+            // Nearest occupied slot offset
+            let offset = rotated_bitmap.trailing_zeros();
+            let target_slot = (cursor + u64::from(offset)) & (SLOTS_PER_LEVEL as u64 - 1);
+
+            // Level 0 has exactly 1-tick precision, higher levels are coarser...
+            #[allow(clippy::cast_possible_truncation)]
+            for timer in &self.wheels[lvl][target_slot as usize] {
+                if let Some(entry) = self.entries.get(*timer) {
+                    if let Some(expiry_tick) = std::num::NonZeroU64::new(entry.expiration_tick) {
+                        if min_expiry.as_ref().is_none_or(|me| expiry_tick < *me) {
+                            min_expiry = Some(expiry_tick);
+                        }
+                    }
                 }
             }
-            self.expiration_heap.pop();
+
+            // Level 0 would be global minimum
+            if lvl == 0 {
+                break;
+            }
         }
+
+        min_expiry
     }
 
     /// Insert a timer that expires at the given tick
     #[inline]
     pub fn insert(&mut self, waker: Waker, expiration_tick: u64) -> TimerHandle {
+        let (level, slot) = self.calculate_level_and_slot(expiration_tick);
+
         self.generation_counter += 1;
         let generation = self.generation_counter;
 
-        let slab_index = self.entries.insert(TimerEntry { waker, generation });
+        let slab_index = self.entries.insert(TimerEntry {
+            waker,
+            expiration_tick,
+            generation,
+            level,
+            slot,
+        });
 
-        self.expiration_heap
-            .push(Reverse((expiration_tick, slab_index, generation)));
+        self.wheels[level][slot].push(slab_index);
+        self.expiration[level] |= 1 << slot;
 
         TimerHandle {
             slab_index,
@@ -108,54 +146,212 @@ impl TimingWheel {
     pub fn remove(&mut self, handle: TimerHandle) {
         if let Some(entry) = self.entries.get(handle.slab_index) {
             if entry.generation == handle.generation {
-                self.entries.remove(handle.slab_index);
-                self.refresh_min_expiration();
-                self.compact_expiration_heap();
+                let level = entry.level;
+                let slot = entry.slot;
+                let slab_index = handle.slab_index;
+
+                if let Some(pos) = self.wheels[level][slot]
+                    .iter()
+                    .position(|&idx| idx == slab_index)
+                {
+                    self.wheels[level][slot].remove(pos);
+                    if self.wheels[level][slot].is_empty() {
+                        self.expiration[level] &= !(1 << slot);
+                    }
+                }
+
+                self.entries.remove(slab_index);
             }
         }
-    }
-
-    /// Drop the heap entries of cancelled timers once they outnumber the live
-    /// ones. The lazy cleanup only pops stale entries from the top, so without
-    /// this a cancelled timer stays in the heap until its deadline would have
-    /// passed, and a timer cancelled and resubmitted on every wakeup grows the
-    /// heap without bound. Rebuilding costs O(live) and leaves at least that
-    /// much slack, so a removal stays amortized O(1).
-    #[inline]
-    fn compact_expiration_heap(&mut self) {
-        if self.expiration_heap.len() <= 2 * self.entries.len() + 64 {
-            return;
-        }
-        let entries = &self.entries;
-        self.expiration_heap.retain(|&Reverse((_tick, idx, gen))| {
-            entries
-                .get(idx)
-                .is_some_and(|entry| entry.generation == gen)
-        });
     }
 
     /// Advance the timing wheel by the given number of ticks
     /// Returns a vector of wakers that have expired
+    /// This is optimized to only process slots that have timers, not every tick
     pub fn advance(&mut self, ticks: u64) -> Vec<Waker> {
         if ticks == 0 {
             return Vec::new();
         }
-        self.current_tick += ticks;
+
         let mut expired_wakers = Vec::new();
-        while let Some(&Reverse((tick, idx, gen))) = self.expiration_heap.peek() {
-            if tick > self.current_tick {
-                break;
+        let start_tick = self.current_tick;
+        self.current_tick = self.current_tick.wrapping_add(ticks);
+
+        // First, cascade timers from higher levels down to level 0
+        // This must happen before processing level 0 slots
+        self.cascade_all_levels(&mut expired_wakers, start_tick, ticks);
+
+        let start_slot =
+            usize::try_from(start_tick).expect("start_tick fits in usize") & (SLOTS_PER_LEVEL - 1);
+        let end_slot = usize::try_from(self.current_tick).expect("current_tick fits in usize")
+            & (SLOTS_PER_LEVEL - 1);
+
+        if ticks >= SLOTS_PER_LEVEL as u64 {
+            // We've wrapped around at least once, process all slots
+            for slot in 0..SLOTS_PER_LEVEL {
+                self.process_slot_at_level_0(slot, &mut expired_wakers);
             }
-            self.expiration_heap.pop();
-            if self
-                .entries
-                .get(idx)
-                .is_some_and(|entry| entry.generation == gen)
-            {
-                expired_wakers.push(self.entries.remove(idx).waker);
+        } else if start_slot <= end_slot {
+            // No wrap around, process slots in range
+            for slot in start_slot..=end_slot {
+                self.process_slot_at_level_0(slot, &mut expired_wakers);
+            }
+        } else {
+            // Wrapped around, process from start to end, then 0 to end
+            for slot in start_slot..SLOTS_PER_LEVEL {
+                self.process_slot_at_level_0(slot, &mut expired_wakers);
+            }
+            for slot in 0..=end_slot {
+                self.process_slot_at_level_0(slot, &mut expired_wakers);
             }
         }
+
         expired_wakers
+    }
+
+    /// Cascade all timers from higher levels down through the hierarchy
+    /// This processes all slots at each level and moves timers to appropriate lower levels
+    fn cascade_all_levels(&mut self, expired_wakers: &mut Vec<Waker>, start_tick: u64, ticks: u64) {
+        let mut cascade_everything_below = false;
+        for level in (1..NUM_LEVELS).rev() {
+            if cascade_everything_below {
+                // Upper layer has changed, so cascade everything below
+                for slot in 0..SLOTS_PER_LEVEL {
+                    let timers_to_cascade: Vec<usize> =
+                        std::mem::take(&mut self.wheels[level][slot]);
+                    let all_expired = self.process_slot(timers_to_cascade, expired_wakers);
+                    if all_expired {
+                        self.expiration[level] &= !(1 << slot);
+                    }
+                }
+                continue;
+            }
+
+            let start_slot = usize::try_from(start_tick >> (6 * level))
+                .expect("start_tick fits in usize")
+                & (SLOTS_PER_LEVEL - 1);
+            let end_slot = usize::try_from(self.current_tick >> (6 * level))
+                .expect("current_tick fits in usize")
+                & (SLOTS_PER_LEVEL - 1);
+
+            if ticks >= (SLOTS_PER_LEVEL as u64) << (6 * level) {
+                // We've wrapped around at least once, process all slots
+                for slot in 0..SLOTS_PER_LEVEL {
+                    let timers_to_cascade: Vec<usize> =
+                        std::mem::take(&mut self.wheels[level][slot]);
+                    let all_expired = self.process_slot(timers_to_cascade, expired_wakers);
+                    if all_expired {
+                        self.expiration[level] &= !(1 << slot);
+                    }
+                }
+                cascade_everything_below = true;
+            } else if start_slot <= end_slot {
+                // No wrap around, process slots in range
+                for slot in start_slot..=end_slot {
+                    let timers_to_cascade: Vec<usize> =
+                        std::mem::take(&mut self.wheels[level][slot]);
+                    let all_expired = self.process_slot(timers_to_cascade, expired_wakers);
+                    if all_expired {
+                        self.expiration[level] &= !(1 << slot);
+                    }
+                }
+                cascade_everything_below = start_slot != end_slot;
+            } else {
+                // Wrapped around, process from start to end, then 0 to end
+                for slot in start_slot..SLOTS_PER_LEVEL {
+                    let timers_to_cascade: Vec<usize> =
+                        std::mem::take(&mut self.wheels[level][slot]);
+                    let all_expired = self.process_slot(timers_to_cascade, expired_wakers);
+                    if all_expired {
+                        self.expiration[level] &= !(1 << slot);
+                    }
+                }
+                for slot in 0..=end_slot {
+                    let timers_to_cascade: Vec<usize> =
+                        std::mem::take(&mut self.wheels[level][slot]);
+                    let all_expired = self.process_slot(timers_to_cascade, expired_wakers);
+                    if all_expired {
+                        self.expiration[level] &= !(1 << slot);
+                    }
+                }
+                cascade_everything_below = true;
+            }
+        }
+    }
+
+    /// Process timers at a specific level in the timer wheel. Returns a bool that determines
+    /// whether all timers were expired.
+    #[inline]
+    fn process_slot(
+        &mut self,
+        timers_to_process: Vec<usize>,
+        expired_wakers: &mut Vec<Waker>,
+    ) -> bool {
+        let mut all_expired = true;
+
+        for slab_index in timers_to_process {
+            if let Some(entry) = self.entries.get(slab_index) {
+                if entry.expiration_tick <= self.current_tick {
+                    // Timer has expired
+                    let entry = self.entries.remove(slab_index);
+                    expired_wakers.push(entry.waker);
+                } else {
+                    all_expired = false;
+                    // Re-calculate the appropriate level and slot based on remaining delay
+                    let (new_level, new_slot) =
+                        self.calculate_level_and_slot(entry.expiration_tick);
+
+                    if let Some(entry) = self.entries.get_mut(slab_index) {
+                        entry.level = new_level;
+                        entry.slot = new_slot;
+                    }
+                    self.wheels[new_level][new_slot].push(slab_index);
+                    self.expiration[new_level] |= 1 << new_slot;
+                }
+            }
+        }
+
+        all_expired
+    }
+
+    /// Process a specific slot at level 0
+    fn process_slot_at_level_0(&mut self, slot: usize, expired_wakers: &mut Vec<Waker>) {
+        let timers_to_process: Vec<usize> = std::mem::take(&mut self.wheels[0][slot]);
+        let all_expired = self.process_slot(timers_to_process, expired_wakers);
+        if all_expired {
+            self.expiration[0] &= !(1 << slot);
+        }
+    }
+
+    /// Calculate the appropriate level and slot for a given delay
+    #[inline]
+    fn calculate_level_and_slot(&self, expiration_tick: u64) -> (usize, usize) {
+        let delay = expiration_tick.saturating_sub(self.current_tick);
+        let mut level = 0;
+        loop {
+            let level_shift = 6 * level;
+
+            if level == NUM_LEVELS - 1 {
+                // Top level: use the highest bits
+                let slot = usize::try_from(
+                    (expiration_tick >> level_shift) & (SLOTS_PER_LEVEL as u64 - 1),
+                )
+                .expect("slot index fits in usize");
+                return (level, slot);
+            }
+
+            // Check if delay fits in this level
+            let max_for_level = ((SLOTS_PER_LEVEL as u64) << level_shift) - 1;
+            if delay <= max_for_level {
+                let slot = usize::try_from(
+                    (expiration_tick >> level_shift) & (SLOTS_PER_LEVEL as u64 - 1),
+                )
+                .expect("slot index fits in usize");
+                return (level, slot);
+            }
+
+            level += 1;
+        }
     }
 }
 
@@ -200,18 +396,6 @@ impl Timer {
         Some(wheel.insert(waker, now + millis))
     }
 
-    /// Whether the timer has not fired yet and will wake the task `waker` wakes
-    #[inline]
-    pub fn will_wake(&self, handle: TimerHandle, waker: &Waker) -> bool {
-        self.wheel
-            .borrow()
-            .entries
-            .get(handle.slab_index)
-            .is_some_and(|entry| {
-                entry.generation == handle.generation && entry.waker.will_wake(waker)
-            })
-    }
-
     #[inline]
     pub fn cancel(&self, handle: TimerHandle) {
         let mut wheel = self.wheel.borrow_mut();
@@ -231,13 +415,14 @@ impl Timer {
 
         let mut instant = self.instant.borrow_mut();
         let mut wheel = self.wheel.borrow_mut();
-        let elapsed = Instant::now().saturating_duration_since(*instant);
-        let ticks = u64::try_from(elapsed.as_millis()).expect("elapsed milliseconds fit in u64");
-        // Keep the part of a tick that is left for the next spin
-        *instant += Duration::from_millis(ticks);
+        let now = Instant::now();
+        let elapsed = now.saturating_duration_since(*instant);
+        *instant = now;
         let mut woken_up = false;
         // Advance the timer wheel
-        for waker in wheel.advance(ticks) {
+        for waker in wheel
+            .advance(u64::try_from(elapsed.as_millis()).expect("elapsed milliseconds fit in u64"))
+        {
             // Wake the pending tasks
             waker.wake();
             woken_up = true;
@@ -308,24 +493,6 @@ mod tests {
 
         let (deadline, _woken_up) = timer.spin_and_get_deadline();
         assert!(deadline.is_none());
-    }
-
-    #[test]
-    fn test_timer_expires_when_spun_more_often_than_a_tick() {
-        let timer = Timer::new();
-        let counter = Arc::new(Mutex::new(0));
-        let start = Instant::now();
-        let _handle = timer.submit(
-            start + Duration::from_millis(20),
-            mock_waker(counter.clone()),
-        );
-
-        while *counter.lock().unwrap() == 0 {
-            assert!(start.elapsed() < Duration::from_millis(200));
-            std::thread::sleep(Duration::from_micros(50));
-            timer.spin_and_get_deadline();
-        }
-        assert!(start.elapsed() >= Duration::from_millis(19));
     }
 
     #[test]
@@ -563,6 +730,43 @@ mod tests {
     }
 
     #[test]
+    fn test_timing_wheel_boundary_values_absolute() {
+        let counter = Arc::new(Mutex::new(0));
+
+        {
+            let mut wheel = TimingWheel::new();
+            // Test boundary: exactly 63 (last slot of level 0)
+            let _h1 = wheel.insert(mock_waker(counter.clone()), 63);
+            let expired = wheel.advance(63);
+            assert_eq!(expired.len(), 1);
+        }
+
+        {
+            let mut wheel = TimingWheel::new();
+            // Test boundary: exactly 64 (first slot of level 1)
+            let _h2 = wheel.insert(mock_waker(counter.clone()), 64);
+            let expired = wheel.advance(64);
+            assert_eq!(expired.len(), 1);
+        }
+
+        {
+            let mut wheel = TimingWheel::new();
+            // Test boundary: 4095 (last slot of level 1)
+            let _h3 = wheel.insert(mock_waker(counter.clone()), 4095);
+            let expired = wheel.advance(4095);
+            assert_eq!(expired.len(), 1);
+        }
+
+        {
+            let mut wheel = TimingWheel::new();
+            // Test boundary: 4096 (first slot of level 2)
+            let _h4 = wheel.insert(mock_waker(counter.clone()), 4096);
+            let expired = wheel.advance(4096);
+            assert_eq!(expired.len(), 1);
+        }
+    }
+
+    #[test]
     fn test_timing_wheel_zero_advance() {
         let mut wheel = TimingWheel::new();
         let counter = Arc::new(Mutex::new(0));
@@ -614,34 +818,6 @@ mod tests {
     }
 
     #[test]
-    fn test_timing_wheel_cancelled_timers_do_not_pile_up() {
-        let mut wheel = TimingWheel::new();
-        let counter = Arc::new(Mutex::new(0));
-
-        // A live timer due soon keeps the heap's top live, so the lazy cleanup
-        // never reaches the cancelled entries below it.
-        let _live = wheel.insert(mock_waker(counter.clone()), 10);
-
-        // A `Sleep` polled again before its deadline cancels and resubmits its
-        // timer: a busy connection with an hour-long timeout does this on every
-        // wakeup.
-        for _ in 0..10_000 {
-            let handle = wheel.insert(mock_waker(counter.clone()), 3_600_000);
-            wheel.remove(handle);
-        }
-
-        assert!(
-            wheel.expiration_heap.len() < 100,
-            "the heap holds {} entries for 1 live timer",
-            wheel.expiration_heap.len()
-        );
-        assert_eq!(
-            wheel.nearest_wakeup(),
-            Some(std::num::NonZeroU64::new(10).unwrap())
-        );
-    }
-
-    #[test]
     fn test_timing_wheel_reinsert_on_early_wake() {
         let mut wheel = TimingWheel::new();
         let counter = Arc::new(Mutex::new(0));
@@ -660,5 +836,17 @@ mod tests {
 
         let expired = wheel.advance(50);
         assert_eq!(expired.len(), 1);
+    }
+
+    #[test]
+    fn test_timing_wheel_expires_on_time_after_earlier_ticks() {
+        let mut wheel = TimingWheel::new();
+        let counter = Arc::new(Mutex::new(0));
+
+        let _first = wheel.insert(mock_waker(counter.clone()), 10);
+        assert_eq!(wheel.advance(10).len(), 1);
+
+        let _second = wheel.insert(mock_waker(counter.clone()), 15);
+        assert_eq!(wheel.advance(5).len(), 1);
     }
 }

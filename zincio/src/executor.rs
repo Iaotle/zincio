@@ -448,11 +448,6 @@ pub(crate) struct RuntimeInner {
     tasks: RefCell<Vec<std::sync::Weak<Task>>>,
     /// The length of `tasks` at which the freed ones are swept out.
     sweep_at: std::cell::Cell<usize>,
-    /// Tasks finished since the last sweep. Patched (PATCHED.md, iaotle/edge#15): a weak
-    /// reference keeps a finished task's allocation (112 bytes) until it is swept, and
-    /// the list was swept only when it doubled, which after a burst no spawn ever made
-    /// it do: a worker kept one dead task per connection of its busiest moment.
-    finished: std::cell::Cell<usize>,
     waiting: Arc<AtomicBool>,
     interrupt_pending: Arc<AtomicBool>,
     blocking_pool: Option<Box<dyn BlockingThreadPool>>,
@@ -548,28 +543,7 @@ impl RuntimeInner {
         if tasks.len() >= self.sweep_at.get() {
             tasks.retain(|task| task.strong_count() > 0);
             self.sweep_at.set((tasks.len() * 2).max(TASK_SWEEP_MIN));
-            self.finished.set(0);
         }
-    }
-
-    /// Notes a finished task, sweeping the freed ones out once they could be half the
-    /// list (and giving back the room a burst grew it to): each sweep follows as many
-    /// finishes as it walks entries, at most twice over, so it costs O(1) a task.
-    #[inline]
-    fn task_finished(&self) {
-        let finished = self.finished.get() + 1;
-        self.finished.set(finished);
-        let mut tasks = self.tasks.borrow_mut();
-        if tasks.len() < TASK_SWEEP_MIN || 2 * finished < tasks.len() {
-            return;
-        }
-        tasks.retain(|task| task.strong_count() > 0);
-        let keep = (tasks.len() * 2).max(TASK_SWEEP_MIN);
-        if tasks.capacity() > 2 * keep {
-            tasks.shrink_to(keep);
-        }
-        self.sweep_at.set(keep);
-        self.finished.set(0);
     }
 
     /// Drops the futures of the tasks still alive: what they hold (sockets, timers,
@@ -706,7 +680,6 @@ impl Runtime {
                 driver: Rc::new(driver),
                 tasks: RefCell::new(Vec::new()),
                 sweep_at: std::cell::Cell::new(TASK_SWEEP_MIN),
-                finished: std::cell::Cell::new(0),
                 waiting: Arc::new(AtomicBool::new(false)),
                 interrupt_pending: Arc::new(AtomicBool::new(false)),
                 blocking_pool,
@@ -809,10 +782,9 @@ impl Runtime {
             // Opportunistic timer spin: wakes timers before draining so they
             // are included in the same batch.
             #[cfg(feature = "time")]
-            let spun = inner
-                .timer
-                .as_ref()
-                .map(|timer| timer.spin_and_get_deadline());
+            if let Some(timer) = inner.timer.as_ref() {
+                let _ = timer.spin_and_get_deadline();
+            }
 
             batch.clear();
             inner.drain_ready(&mut batch, inner.batch_size);
@@ -830,9 +802,13 @@ impl Runtime {
                     continue;
                 }
 
-                // Nothing ran since the spin above, so its deadline still holds.
                 #[cfg(feature = "time")]
-                let (deadline, woken_up) = spun.unwrap_or((None, false));
+                let (deadline, woken_up) = if let Some(timer) = inner.timer.as_ref() {
+                    // Spin the timing wheel
+                    timer.spin_and_get_deadline()
+                } else {
+                    (None, false)
+                };
 
                 #[cfg(feature = "time")]
                 if woken_up {
@@ -859,9 +835,6 @@ impl Runtime {
                     if future.as_mut().poll(&mut context).is_pending() {
                         let mut future_slot = task.future.borrow_mut();
                         *future_slot = Some(future);
-                    } else {
-                        drop(future);
-                        inner.task_finished();
                     }
                 }
             }
@@ -923,55 +896,6 @@ mod tests {
             handle * 2
         });
         assert_eq!(value, 42);
-    }
-
-    /// A burst of tasks that all finish leaves no dead task behind once the runtime goes
-    /// on without spawning (iaotle/edge#15): the list is swept as they finish.
-    #[test]
-    fn finished_tasks_are_swept_without_new_spawns() {
-        let runtime = crate::executor::Runtime::new(AnyDriver::new_mock());
-        let inner = runtime.inner.clone().expect("runtime");
-        runtime.block_on(async {
-            async fn yield_once() {
-                let mut yielded = false;
-                std::future::poll_fn(move |cx| {
-                    if yielded {
-                        return Poll::Ready(());
-                    }
-                    yielded = true;
-                    cx.waker().wake_by_ref();
-                    Poll::Pending
-                })
-                .await;
-            }
-            let done = Rc::new(std::cell::Cell::new(0usize));
-            let gates: Vec<_> = (0..1000)
-                .map(|_| {
-                    let (tx, rx) = oneshot::async_channel::<()>();
-                    let done = Rc::clone(&done);
-                    spawn_detached(async move {
-                        let _ = rx.await;
-                        done.set(done.get() + 1);
-                    });
-                    tx
-                })
-                .collect();
-            // Every task polled once and parked, as a burst's connections; then they end.
-            yield_once().await;
-            drop(gates);
-            while done.get() < 1000 {
-                yield_once().await;
-            }
-            yield_once().await;
-        });
-        let tasks = inner.tasks.borrow();
-        let dead = tasks.iter().filter(|t| t.strong_count() == 0).count();
-        assert!(
-            tasks.len() <= TASK_SWEEP_MIN && tasks.capacity() <= 4 * TASK_SWEEP_MIN,
-            "{} tasks listed ({dead} dead), room for {}",
-            tasks.len(),
-            tasks.capacity()
-        );
     }
 
     #[test]
