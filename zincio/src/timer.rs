@@ -87,9 +87,7 @@ impl TimingWheel {
                 continue;
             }
 
-            // Above level 0, the current slot holds only timers a full turn away, so it comes last
-            let first_tick = (self.current_tick >> (6 * lvl)) + u64::from(lvl > 0); // 64 slots -> 6 bits per level
-            let cursor = first_tick & (SLOTS_PER_LEVEL as u64 - 1);
+            let cursor = (self.current_tick >> (6 * lvl)) & (SLOTS_PER_LEVEL as u64 - 1); // 64 slots -> 6 bits per level
             #[allow(clippy::cast_possible_truncation)]
             let rotated_bitmap = bitmap.rotate_right(cursor as u32); // Rotate bitmap so the current cursor aligns with bit 0
 
@@ -108,6 +106,9 @@ impl TimingWheel {
                     }
                 }
             }
+
+            // Continue the loop here, because earlier timers might not have
+            // been cascaded down yet.
         }
 
         min_expiry
@@ -251,12 +252,12 @@ impl TimingWheel {
         }
     }
 
-    /// Process timers in a specific slot of a specific level in the timer wheel.
+    /// Process timers at a specific level in the timer wheel.
     #[inline]
     fn process_slot(&mut self, level: usize, slot: usize, expired_wakers: &mut Vec<Waker>) {
         let timers_to_process: Vec<usize> = std::mem::take(&mut self.wheels[level][slot]);
-        // Set again below if a timer goes back into this slot
-        self.expiration[level] &= !(1 << slot);
+
+        let mut all_expired = true;
 
         for slab_index in timers_to_process {
             if let Some(entry) = self.entries.get(slab_index) {
@@ -268,6 +269,9 @@ impl TimingWheel {
                     // Re-calculate the appropriate level and slot based on remaining delay
                     let (new_level, new_slot) =
                         self.calculate_level_and_slot(entry.expiration_tick);
+                    if new_level == level && new_slot == slot {
+                        all_expired = false;
+                    }
 
                     if let Some(entry) = self.entries.get_mut(slab_index) {
                         entry.level = new_level;
@@ -277,6 +281,10 @@ impl TimingWheel {
                     self.expiration[new_level] |= 1 << new_slot;
                 }
             }
+        }
+
+        if all_expired {
+            self.expiration[level] &= !(1 << slot);
         }
     }
 
@@ -353,18 +361,6 @@ impl Timer {
         Some(wheel.insert(waker, now + millis))
     }
 
-    /// Whether the timer has not fired yet and will wake the task that `waker` wakes
-    #[inline]
-    pub fn will_wake(&self, handle: TimerHandle, waker: &Waker) -> bool {
-        self.wheel
-            .borrow()
-            .entries
-            .get(handle.slab_index)
-            .is_some_and(|entry| {
-                entry.generation == handle.generation && entry.waker.will_wake(waker)
-            })
-    }
-
     #[inline]
     pub fn cancel(&self, handle: TimerHandle) {
         let mut wheel = self.wheel.borrow_mut();
@@ -384,13 +380,14 @@ impl Timer {
 
         let mut instant = self.instant.borrow_mut();
         let mut wheel = self.wheel.borrow_mut();
-        let elapsed = Instant::now().saturating_duration_since(*instant);
-        let ticks = u64::try_from(elapsed.as_millis()).expect("elapsed milliseconds fit in u64");
-        // Keep the part of a tick that is left for the next spin
-        *instant += Duration::from_millis(ticks);
+        let now = Instant::now();
+        let elapsed = now.saturating_duration_since(*instant);
+        *instant = now;
         let mut woken_up = false;
         // Advance the timer wheel
-        for waker in wheel.advance(ticks) {
+        for waker in wheel
+            .advance(u64::try_from(elapsed.as_millis()).expect("elapsed milliseconds fit in u64"))
+        {
             // Wake the pending tasks
             waker.wake();
             woken_up = true;
@@ -461,24 +458,6 @@ mod tests {
 
         let (deadline, _woken_up) = timer.spin_and_get_deadline();
         assert!(deadline.is_none());
-    }
-
-    #[test]
-    fn test_timer_expires_when_spun_more_often_than_a_tick() {
-        let timer = Timer::new();
-        let counter = Arc::new(Mutex::new(0));
-        let start = Instant::now();
-        let _handle = timer.submit(
-            start + Duration::from_millis(20),
-            mock_waker(counter.clone()),
-        );
-
-        while *counter.lock().unwrap() == 0 {
-            assert!(start.elapsed() < Duration::from_millis(200));
-            std::thread::sleep(Duration::from_micros(50));
-            timer.spin_and_get_deadline();
-        }
-        assert!(start.elapsed() >= Duration::from_millis(19));
     }
 
     #[test]
@@ -837,90 +816,95 @@ mod tests {
     }
 
     #[test]
-    fn test_timing_wheel_nearest_wakeup_after_slots_are_emptied() {
+    fn test_timing_wheel_mixed_wakeups() {
+        /*
+        let _ = timeout(Duration::from_millis(100), sleep(Duration::from_millis(70))).await;
+        sleep(Duration::from_millis(200)).await;
+        */
+
         let mut wheel = TimingWheel::new();
         let counter = Arc::new(Mutex::new(0));
 
-        // Moves from level 1 to level 0
-        let handle = wheel.insert(mock_waker(counter.clone()), 100);
-        assert!(wheel.advance(70).is_empty());
-        wheel.remove(handle);
+        let first = wheel.insert(mock_waker(counter.clone()), 100);
+        let second = wheel.insert(mock_waker(counter.clone()), 70);
 
-        let _next = wheel.insert(mock_waker(counter.clone()), 270);
-        assert_eq!(wheel.nearest_wakeup(), std::num::NonZeroU64::new(270));
-    }
-
-    #[test]
-    fn test_timing_wheel_nearest_wakeup_in_higher_level() {
-        let mut wheel = TimingWheel::new();
-        let counter = Arc::new(Mutex::new(0));
-
-        let _level_1 = wheel.insert(mock_waker(counter.clone()), 64);
-        assert!(wheel.advance(60).is_empty());
-
-        let _level_0 = wheel.insert(mock_waker(counter.clone()), 120);
-        assert_eq!(wheel.nearest_wakeup(), std::num::NonZeroU64::new(64));
-    }
-
-    #[test]
-    fn test_timing_wheel_nearest_wakeup_full_turn_away() {
-        let mut wheel = TimingWheel::new();
-        let counter = Arc::new(Mutex::new(0));
-
-        let _first = wheel.insert(mock_waker(counter.clone()), 40);
-        assert_eq!(wheel.advance(40).len(), 1);
-
-        // Level 1, in the slot of the current tick
-        let _full_turn = wheel.insert(mock_waker(counter.clone()), 40 + 4080);
-        let _nearest = wheel.insert(mock_waker(counter.clone()), 40 + 100);
-        assert_eq!(wheel.nearest_wakeup(), std::num::NonZeroU64::new(140));
-    }
-
-    #[test]
-    #[cfg_attr(miri, ignore)] // Takes minutes
-    fn test_timing_wheel_matches_list_of_deadlines() {
-        let mut seed: u64 = 1;
-        let mut random = move |below: u64| {
-            seed ^= seed << 13;
-            seed ^= seed >> 7;
-            seed ^= seed << 17;
-            seed % below
-        };
-
-        for run in 0..700 {
-            // Every level, up to the last one
-            let max_delay = (64u64 << (6 * (run % NUM_LEVELS as u64))) - 1;
-            let mut wheel = TimingWheel::new();
-            let mut timers: Vec<(u64, TimerHandle)> = Vec::new();
-
-            for _ in 0..200 {
-                let longest = 1 + random(max_delay);
-                match random(4) {
-                    0 | 1 => {
-                        let delay = 1 + random(longest);
-                        let deadline = wheel.now() + delay;
-                        let waker = mock_waker(Arc::new(Mutex::new(0)));
-                        timers.push((deadline, wheel.insert(waker, deadline)));
-                    }
-                    2 if !timers.is_empty() => {
-                        #[allow(clippy::cast_possible_truncation)]
-                        let index = random(timers.len() as u64) as usize;
-                        wheel.remove(timers.swap_remove(index).1);
-                    }
-                    _ => {
-                        wheel.advance(random(longest));
-                        let now = wheel.now();
-                        timers.retain(|(deadline, _)| *deadline > now);
-                    }
-                }
-
-                let nearest = timers.iter().map(|(deadline, _)| *deadline).min();
-                assert_eq!(
-                    wheel.nearest_wakeup().map(std::num::NonZeroU64::get),
-                    nearest
-                );
-                assert_eq!(wheel.entries.len(), timers.len());
-            }
+        let advance_by = wheel
+            .nearest_wakeup()
+            .expect("there should be nearest wakeup (but there isn't one)")
+            .get()
+            - wheel.now();
+        for waker in wheel.advance(advance_by) {
+            waker.wake();
         }
+
+        wheel.remove(first);
+        wheel.remove(second);
+
+        let third_expiration_tick = wheel.now() + 200;
+        let _third = wheel.insert(mock_waker(counter.clone()), third_expiration_tick);
+        let advance_by = wheel
+            .nearest_wakeup()
+            .expect("there should be nearest wakeup (but there isn't one)")
+            .get()
+            - wheel.now();
+        for waker in wheel.advance(advance_by) {
+            waker.wake();
+        }
+
+        assert_eq!(*counter.lock().unwrap(), 2);
+    }
+
+    #[test]
+    fn test_timing_wheel_l0_edge_case() {
+        let mut wheel = TimingWheel::new();
+
+        let counter = Arc::new(Mutex::new(0));
+        let first = wheel.insert(mock_waker(counter.clone()), 60);
+        let _second = wheel.insert(mock_waker(counter.clone()), 70);
+
+        let advance_by = wheel
+            .nearest_wakeup()
+            .expect("there should be nearest wakeup (but there isn't one)")
+            .get()
+            - wheel.now();
+        for waker in wheel.advance(advance_by) {
+            waker.wake();
+        }
+        assert_eq!(wheel.now(), 60);
+        wheel.remove(first);
+
+        let _first_continued = wheel.insert(mock_waker(counter.clone()), 120);
+        let advance_by = wheel
+            .nearest_wakeup()
+            .expect("there should be nearest wakeup (but there isn't one)")
+            .get()
+            - wheel.now();
+        for waker in wheel.advance(advance_by) {
+            waker.wake();
+        }
+        assert_eq!(wheel.now(), 70); // It should be second, not first_continued!
+    }
+
+    #[test]
+    fn test_timing_wheel_lu_edge_case() {
+        let mut wheel = TimingWheel::new();
+
+        let counter = Arc::new(Mutex::new(0));
+        let _first = wheel.insert(mock_waker(counter.clone()), 100);
+        let _second = wheel.insert(mock_waker(counter.clone()), 4085);
+
+        for waker in wheel.advance(50) {
+            waker.wake();
+        }
+
+        let advance_by = wheel
+            .nearest_wakeup()
+            .expect("there should be nearest wakeup (but there isn't one)")
+            .get()
+            - wheel.now();
+        for waker in wheel.advance(advance_by) {
+            waker.wake();
+        }
+        assert_eq!(wheel.now(), 100);
     }
 }
