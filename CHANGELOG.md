@@ -7,6 +7,7 @@
 - Fixed short sleeps and timeouts being up to 64ms late ([GitHub issue](https://github.com/ferronweb/zincio/issues/46))
 - Improved the expiration-tracking performance of an internal timing wheel (used when using time-based operations from `zincio`).
 - The `io_uring` driver now skips a cancel operation when deregistering a handle when no other operation is pending. This would improve performance in some cases. ([thank you, @Iaotle](https://github.com/ferronweb/zincio/pull/44))
+- Fixed sleeps ending late while the runtime is busy with short tasks.
 
 ## `zincio` 0.2.32
 
