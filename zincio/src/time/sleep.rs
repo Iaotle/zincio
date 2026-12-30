@@ -171,6 +171,8 @@ impl Future for Sleep {
 
         // The pending timer will already wake this task.
         if let Some(handle) = this.handle {
+            // Expired timer handles would lead to `will_wake` returning
+            // `false` anyway, so no risk of that stalling the sleep.
             if timer_rc.will_wake(handle, cx.waker()) {
                 return Poll::Pending;
             }
@@ -179,8 +181,14 @@ impl Future for Sleep {
         // Check if the deadline has actually been reached.
         if Instant::now() >= this.deadline {
             this.fired.set(true);
-            // Drop the handle (we'll also attempt to cancel it in Drop if it remains).
+
+            // The handle would be no longer used
+            if let Some(handle) = this.handle {
+                // It's likely expired and removed, but remove it again just in case
+                timer_rc.cancel(handle);
+            }
             this.handle = None;
+
             return Poll::Ready(());
         }
 
