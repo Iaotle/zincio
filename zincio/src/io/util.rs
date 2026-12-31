@@ -275,7 +275,7 @@ mod tests {
         let (started_tx, started) = mpsc::channel();
         let (go_on, go_on_rx) = mpsc::channel::<()>();
         let (seen_tx, seen) = mpsc::channel();
-        runtime.block_on(async {
+        runtime.block_on(async move {
             let at_work = Arc::clone(&freed);
             {
                 let mut call = pin!(run_blocking_with_state(
