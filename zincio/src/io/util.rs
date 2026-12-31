@@ -246,3 +246,55 @@ where
     .await;
     (result, state.into_inner())
 }
+
+#[cfg(all(test, feature = "blocking-default"))]
+mod tests {
+    use std::future::Future;
+    use std::pin::pin;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{mpsc, Arc};
+    use std::task::{Context, Poll};
+
+    use super::run_blocking_with_state;
+
+    /// Notes that it was dropped, as a buffer's memory would be handed back.
+    struct Buffer(Arc<AtomicBool>);
+
+    impl Drop for Buffer {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::SeqCst);
+        }
+    }
+
+    /// A caller that goes away (a cancelled read) leaves the pool thread its buffer.
+    #[cfg_attr(miri, ignore)]
+    #[test]
+    fn the_state_outlives_a_caller_that_is_dropped() {
+        let runtime = crate::executor::Runtime::new(crate::driver::AnyDriver::new_mock());
+        let freed = Arc::new(AtomicBool::new(false));
+        let (started_tx, started) = mpsc::channel();
+        let (go_on, go_on_rx) = mpsc::channel::<()>();
+        let (seen_tx, seen) = mpsc::channel();
+        runtime.block_on(async {
+            let at_work = Arc::clone(&freed);
+            {
+                let mut call = pin!(run_blocking_with_state(
+                    Buffer(Arc::clone(&freed)),
+                    move |_buffer| {
+                        started_tx.send(()).unwrap();
+                        go_on_rx.recv().unwrap();
+                        seen_tx.send(at_work.load(Ordering::SeqCst)).unwrap();
+                    }
+                ));
+                let mut cx = Context::from_waker(std::task::Waker::noop());
+                assert!(matches!(call.as_mut().poll(&mut cx), Poll::Pending));
+                started.recv().unwrap();
+            }
+            go_on.send(()).unwrap();
+            assert!(
+                !seen.recv().unwrap(),
+                "the buffer was freed while the pool thread worked on it"
+            );
+        });
+    }
+}
