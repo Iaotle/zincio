@@ -721,7 +721,7 @@ mod tests {
 
     use mio::Interest;
 
-    use crate::driver::{AnyDriver, RegistrationMode};
+    use crate::driver::{AnyDriver, Driver, RegistrationMode};
     use crate::fd_inner::InnerRawHandle;
 
     fn driver() -> Rc<AnyDriver> {
@@ -820,5 +820,42 @@ mod tests {
             drop(second);
             assert!(other_end_is_gone(&peer), "completed: {completed}");
         }
+    }
+
+    /// What a dropped operation leaves behind once the kernel is done with it.
+    fn left_after_drop(completed_before: bool) -> usize {
+        let AnyDriver::IoUring(driver) = AnyDriver::new_uring_with_entries(8).unwrap() else {
+            unreachable!()
+        };
+        let entry = io_uring::opcode::Nop::new()
+            .build()
+            .user_data(super::UringDriver::encode_completion_key(0));
+        driver.state.borrow_mut().completions.insert(super::Completion {
+            waiter: Some(Waker::noop().clone()),
+            completed: None,
+            ignored_data: None,
+        });
+        driver.push_entry(&entry).unwrap();
+        if completed_before {
+            Driver::flush(&driver);
+        }
+        // As the `Drop` of `ReadAtOp` and the others do.
+        driver.ignore_completion(0, Box::new(vec![0u8; 1 << 16]));
+        Driver::flush(&driver);
+        Driver::flush(&driver);
+        let left = driver.state.borrow().completions.len();
+        left
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn an_operation_dropped_before_it_completes_leaves_nothing() {
+        assert_eq!(left_after_drop(false), 0);
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn an_operation_dropped_after_it_completed_leaves_nothing() {
+        assert_eq!(left_after_drop(true), 0);
     }
 }
